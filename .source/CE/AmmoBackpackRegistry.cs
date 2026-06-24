@@ -11,11 +11,20 @@ namespace Exosuit.CE
     {
         private static readonly Dictionary<int, List<CompAmmoBackpack>> Cache = new();
 
+        // 负缓存：记录"无弹药背包"的pawn及确认时的游戏刻。
+        // CurAmmoProjectile / HasAmmo / CanBeFiredNow 等CE热点会对每个CE pawn频繁调用本注册表，
+        // 而绝大多数pawn并未穿戴弹药背包。若不缓存"无背包"结果，每次调用都要遍历全部穿戴物并
+        // TryGetComp，在战斗中造成可观的卡顿。此处在 RecheckTicks 窗口内跳过重复扫描；
+        // 穿戴背包时由 OnWear/Invalidate 立即失效。
+        private static readonly Dictionary<int, int> NoBackpackSince = new();
+        private const int RecheckTicks = 600; // ~10s @ 1x，窗口内跳过穿戴物扫描
+
         // 使缓存失效
         public static void Invalidate(Pawn pawn)
         {
             if (pawn == null) return;
             Cache.Remove(pawn.thingIDNumber);
+            NoBackpackSince.Remove(pawn.thingIDNumber);
         }
 
         // 获取或重建缓存
@@ -43,6 +52,13 @@ namespace Exosuit.CE
                 if (!stale) return cached;
                 Cache.Remove(id);
             }
+            // 负缓存命中：近期已确认无背包，跳过穿戴物扫描。
+            // (uint)差值的写法可在读档导致游戏刻倒退时自动视为过期。
+            else if (NoBackpackSince.TryGetValue(id, out int since)
+                     && (uint)((Find.TickManager?.TicksGame ?? 0) - since) < (uint)RecheckTicks)
+            {
+                return null;
+            }
 
             List<CompAmmoBackpack> list = null;
             foreach (var apparel in pawn.apparel.WornApparel)
@@ -53,13 +69,21 @@ namespace Exosuit.CE
                 list.Add(comp);
             }
             if (list != null)
+            {
                 Cache[id] = list;
+                NoBackpackSince.Remove(id);
+            }
+            else
+            {
+                NoBackpackSince[id] = Find.TickManager?.TicksGame ?? 0;
+            }
             return list;
         }
 
         public static void OnWear(Pawn pawn, CompAmmoBackpack comp)
         {
             int id = pawn.thingIDNumber;
+            NoBackpackSince.Remove(id); // 穿戴背包，负缓存立即失效
             if (!Cache.TryGetValue(id, out var list))
             {
                 list = new List<CompAmmoBackpack>();
