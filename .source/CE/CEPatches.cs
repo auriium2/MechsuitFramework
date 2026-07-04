@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using CombatExtended;
 using HarmonyLib;
 using RimWorld;
@@ -21,6 +22,27 @@ namespace Exosuit.CE
         
         // 记录来自弹药背包的虚拟弹药
         private static readonly Dictionary<Thing, CompAmmoBackpack> AmmoFromBackpack = new();
+
+        // 每帧被 CE 高频轮询的 5 个 getter（CurAmmoProjectile / HasAmmo / CanBeFiredNow /
+        // EmptyMagazine / CurMagCount）都要解析"这把武器当前对应的弹药背包"，而对绝大多数
+        // 没有背包的武器（袭击者、炮塔枪械等）这条路径每次轮询都要先调用 CompAmmoUser.Holder
+        // 再扫描 apparel，纯属浪费——这正是性能分析里 CompAmmoUser:get_Holder 高居榜首的原因。
+        // 这里按武器做一层"同 tick"缓存：同一游戏 tick 内（包含暂停时渲染的多帧）复用背包解析
+        // 结果。游戏状态只在 tick 内变化，因此同 tick 复用与逐次重算行为完全一致；背包的实时
+        // 弹药状态仍由各 postfix 自行读取，缓存的只是"选中哪个背包"。ConditionalWeakTable 在
+        // 武器被 GC 时自动清除条目，不会泄漏。
+        private sealed class WeaponBackpackCache
+        {
+            public int tick = int.MinValue;
+            public int gen = -1;
+            public CompAmmoBackpack backpack;
+        }
+
+        private static readonly ConditionalWeakTable<CompAmmoUser, WeaponBackpackCache> WeaponBackpackCacheTable = new();
+
+        // 任何弹药背包的穿脱都会自增此代数，令所有已缓存的武器解析结果立即失效——这样即便在
+        // 同一 tick 内穿上/脱下背包，也会被立刻反映，缓存与逐次重算完全等价。
+        private static int WeaponBackpackCacheGeneration;
         
         #region 背包实例缓存（委托给 AmmoBackpackRegistry）
 
@@ -31,6 +53,7 @@ namespace Exosuit.CE
             var comp = newApparel.TryGetComp<CompAmmoBackpack>();
             if (comp == null) return;
             AmmoBackpackRegistry.OnWear(__instance.pawn, comp);
+            WeaponBackpackCacheGeneration++;
         }
 
         [HarmonyPatch(typeof(Pawn_ApparelTracker), nameof(Pawn_ApparelTracker.Remove))]
@@ -40,6 +63,7 @@ namespace Exosuit.CE
             var comp = ap.TryGetComp<CompAmmoBackpack>();
             if (comp == null) return;
             AmmoBackpackRegistry.OnRemove(__instance.pawn, comp);
+            WeaponBackpackCacheGeneration++;
         }
 
         #endregion
@@ -108,10 +132,7 @@ namespace Exosuit.CE
         {
             if (__result) return;
             
-            var holder = __instance.Holder;
-            if (holder == null) return;
-            
-            var backpack = GetAmmoBackpackForWeapon(holder, __instance);
+            var backpack = ResolveBackpackCached(__instance);
             if (backpack == null) return;
             if (!backpack.HasAmmo) return;
             
@@ -138,10 +159,7 @@ namespace Exosuit.CE
         {
             if (__result) return;
             
-            var holder = __instance.Holder;
-            if (holder == null) return;
-            
-            var backpack = GetAmmoBackpackForWeapon(holder, __instance);
+            var backpack = ResolveBackpackCached(__instance);
             if (backpack == null) return;
             if (!backpack.HasAmmo) return;
             
@@ -168,10 +186,7 @@ namespace Exosuit.CE
         {
             if (!__result) return;
             
-            var holder = __instance.Holder;
-            if (holder == null) return;
-            
-            var backpack = GetAmmoBackpackForWeapon(holder, __instance);
+            var backpack = ResolveBackpackCached(__instance);
             if (backpack == null) return;
             if (!backpack.HasAmmo) return;
             
@@ -199,10 +214,7 @@ namespace Exosuit.CE
         {
             if (__result > 0) return;
             
-            var holder = __instance.Holder;
-            if (holder == null) return;
-            
-            var backpack = GetAmmoBackpackForWeapon(holder, __instance);
+            var backpack = ResolveBackpackCached(__instance);
             if (backpack == null) return;
             if (!backpack.HasAmmo) return;
             
@@ -299,10 +311,7 @@ namespace Exosuit.CE
         [HarmonyPostfix]
         public static void CurAmmoProjectile_Postfix(CompAmmoUser __instance, ref ThingDef __result)
         {
-            var holder = __instance.Holder;
-            if (holder == null) return;
-            
-            var backpack = GetAmmoBackpackForWeapon(holder, __instance);
+            var backpack = ResolveBackpackCached(__instance);
             if (backpack == null) return;
             if (!backpack.HasAmmo) return;
             
@@ -348,10 +357,7 @@ namespace Exosuit.CE
         {
             if (__result) return;
             
-            var holder = __instance.Holder;
-            if (holder == null) return;
-            
-            var backpack = GetAmmoBackpackForWeapon(holder, __instance);
+            var backpack = ResolveBackpackCached(__instance);
             if (backpack == null) return;
             if (!backpack.HasAmmo) return;
             
@@ -409,6 +415,33 @@ namespace Exosuit.CE
         // 委托给AmmoBackpackRegistry
         public static CompAmmoBackpack GetAmmoBackpackForWeapon(Pawn pawn, CompAmmoUser compAmmo)
             => AmmoBackpackRegistry.GetForWeapon(pawn, compAmmo);
+
+        // 高频 getter 专用：解析武器对应背包，并按"同 tick"缓存以消除重复的 Holder 解析与
+        // apparel 扫描。缓存未命中或不在游戏内时，退化为直接解析（与原逻辑等价）。
+        private static CompAmmoBackpack ResolveBackpackCached(CompAmmoUser compAmmo)
+        {
+            int tick = Find.TickManager?.TicksGame ?? int.MinValue;
+
+            // 不在游戏内（主菜单/加载等）不缓存，直接解析。
+            if (tick == int.MinValue)
+            {
+                var holderNow = compAmmo.Holder;
+                return holderNow == null ? null : GetAmmoBackpackForWeapon(holderNow, compAmmo);
+            }
+
+            int gen = WeaponBackpackCacheGeneration;
+            if (WeaponBackpackCacheTable.TryGetValue(compAmmo, out var cache) && cache.tick == tick && cache.gen == gen)
+                return cache.backpack;
+
+            var holder = compAmmo.Holder;
+            var backpack = holder == null ? null : GetAmmoBackpackForWeapon(holder, compAmmo);
+
+            cache = WeaponBackpackCacheTable.GetValue(compAmmo, static _ => new WeaponBackpackCache());
+            cache.tick = tick;
+            cache.gen = gen;
+            cache.backpack = backpack;
+            return backpack;
+        }
 
         public static CompAmmoBackpack GetAmmoBackpack(Pawn pawn)
             => AmmoBackpackRegistry.GetActive(pawn);
